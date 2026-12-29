@@ -166,6 +166,9 @@ class EngineConfig:
     # rule (always-long or a forecast gate) on the served windows where that rule still beats it. Weight falls
     # linearly to 0 by the last generation, so PPO has the final word. 0 = off
     guide_coef: float = 0.0
+    # the lock also keeps the pool's share of windows where simply holding is the best rule, so chasing forecast
+    # windows cannot teach the traders to stay out of the market (needs adv_regime_lock and regret_gate)
+    adv_rule_lock: bool = False
     guide_split: bool = False          # each trader is guided by one rule only (id modulo the number of rules)
 
 
@@ -718,6 +721,10 @@ class CoevolutionEngine:
         return [(self.pool.segments[i].start, self.pool.segments[i].end) for i in idx]
 
     def _adv_select(self, ind, n):
+        if self.cfg.adv_rule_lock:
+            lab = {s.start: f"{s.regime}|{'hold' if self._best_rule[s.start] is None else 'gate'}" for s in self.pool.segments}
+            want = [lab[st] for st, _ in self._uniform_segments(n)]
+            return ind.select_segments(self.pool, n, self.rng, want, np.array([lab[s.start] for s in self.pool.segments]))
         regimes = ([self._regime_by_start[st] for st, _ in self._uniform_segments(n)]
                    if self.cfg.adv_regime_lock else None)
         return ind.select_segments(self.pool, n, self.rng, regimes)
