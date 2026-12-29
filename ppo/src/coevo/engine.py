@@ -162,6 +162,11 @@ class EngineConfig:
     # reference minus always-long, mean rhat24, mean rhat72), so it can aim at windows where the forecast matters
     adv_gate_desc: bool = False
     gate_q: tuple = (0.25,)            # regret_gate antagonist: forecast-gate quantiles
+    # antagonist guidance (V13): after each match, one supervised pass pulling the trader toward the best simple
+    # rule (always-long or a forecast gate) on the served windows where that rule still beats it. Weight falls
+    # linearly to 0 by the last generation, so PPO has the final word. 0 = off
+    guide_coef: float = 0.0
+    guide_split: bool = False          # each trader is guided by one rule only (id modulo the number of rules)
 
 
 class CoevolutionEngine:
@@ -273,6 +278,9 @@ class CoevolutionEngine:
 
         if config.env_fitness == "regret_gate" and self.env_pop is not None:
             self._ref_by_start = self._gate_reference()
+        if config.guide_coef:
+            self._guide_ref = self._gate_reference()
+            self._guide_feats = pool.df[feature_columns].values.astype(np.float32)
 
         # which regime each segment belongs to, so the curriculum the adversary
         # actually served can be logged (not just the genome that chose it)
@@ -668,7 +676,35 @@ class CoevolutionEngine:
         always = SimpleNamespace(predict=lambda obs, deterministic=True: (1, None))
         refs.append([m[self.cfg.fitness_metric] for m in tp.evaluate_on_segments(
             SimpleNamespace(model=always), self.pool.df, self.feature_columns, segs, self.env_kwargs)[1]])
+        if cols:      # which rule won each window (index into rules; None = always long), for guide_coef
+            rules = [(list(self.feature_columns).index(c), float(self.pool.df[c].quantile(q)))
+                     for c in cols for q in self.cfg.gate_q] + [None]
+            self._best_rule = {st: rules[int(np.argmax(r))] for (st, _), *r in zip(segs, *refs)}
+            self._rules, self._rule_score = rules, {st: r for (st, _), *r in zip(segs, *refs)}
         return {st: float(max(r)) for (st, _), *r in zip(segs, *refs)}
+
+    def _guide(self, trader, segs, per_seg, gen):
+        """Supervised step toward the antagonist on windows where it beats the trader (see guide_coef)."""
+        coef = self.cfg.guide_coef * (1 - gen / max(1, self.cfg.generations - 1))
+        k, X, Y = self.cfg.decision_every, [], []
+        for (st, end), m in zip(segs, per_seg):
+            i = trader.trader_id % len(self._rules)
+            ref = self._rule_score[st][i] if self.cfg.guide_split else self._guide_ref[st]
+            if coef <= 0 or ref <= m[self.cfg.fitness_metric]:
+                continue
+            f = self._guide_feats[np.arange(st, end - 1, k)]
+            rule = self._rules[i] if self.cfg.guide_split else self._best_rule[st]
+            y = np.ones(len(f), np.int64) if rule is None else (f[:, rule[0]] > rule[1]).astype(np.int64)
+            for state in ((0, 1, 0), (1, 0, 1)):
+                X.append(np.concatenate([f, np.tile(np.float32(state), (len(f), 1))], 1)); Y.append(y)
+        if not X:
+            return
+        X, Y = torch.as_tensor(np.concatenate(X)), torch.as_tensor(np.concatenate(Y))
+        pol = trader.model.policy
+        for idx in torch.randperm(len(X)).split(256):
+            loss = -coef * pol.get_distribution(X[idx]).log_prob(Y[idx]).mean()
+            pol.optimizer.zero_grad(); loss.backward()
+            torch.nn.utils.clip_grad_norm_(pol.parameters(), 0.5); pol.optimizer.step()
 
     def _uniform_segments(self, n):
         if self.cfg.segment_sampling == "regime_balanced":
@@ -735,6 +771,8 @@ class CoevolutionEngine:
                     trader, self.pool.df, self.feature_columns, segs,
                     kw, cfg.fitness_metric,
                 )
+                if cfg.guide_coef:
+                    self._guide(trader, segs, per_seg, gen)
                 no_trade = [m["no_trade"] for m in per_seg]
                 trader.record(score, float(np.mean(no_trade)), [m[cfg.fitness_metric] for m in per_seg])
 
