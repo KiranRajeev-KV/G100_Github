@@ -728,6 +728,8 @@ class CoevolutionEngine:
                 tp.train_on_segments(
                     trader, self.pool.df, self.feature_columns, segs,
                     kw, cfg.timesteps_per_match,
+                    # until V13 this env was unseeded, so the same run seed gave different models
+                    seed=int(np.random.randint(2**31)),
                 )
                 score, per_seg = tp.evaluate_on_segments(
                     trader, self.pool.df, self.feature_columns, segs,
