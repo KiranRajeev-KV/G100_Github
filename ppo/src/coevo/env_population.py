@@ -85,10 +85,10 @@ class EnvIndividual:
     def selection_probs(self, descriptor_matrix):
         return capped_probs(descriptor_matrix @ self.weights / self.temperature, KL_BUDGET)
 
-    def select_segments(self, pool, n, rng, regimes=None):
+    def select_segments(self, pool, n, rng, regimes=None, labels=None):
         probs = self.selection_probs(pool.descriptor_matrix)
         if regimes is not None:   # regime mix fixed by the caller; the adversary picks within each regime
-            labels = np.array([s.regime for s in pool.segments])
+            labels = np.array([s.regime for s in pool.segments]) if labels is None else labels
             idx = []
             for r in regimes:
                 p = probs * (labels == r)

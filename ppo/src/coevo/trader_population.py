@@ -166,6 +166,14 @@ def train_on_segments(trader, df, feature_columns, segments, env_kwargs, timeste
 def evaluate_on_segments(trader, df, feature_columns, segments, env_kwargs,
                          fitness_metric="sharpe"):
     """Deterministic rollout on each segment; returns (mean fitness, per-segment metrics)."""
+    if (isinstance(trader.model, PPO) and env_kwargs.get("target_position")
+            and env_kwargs.get("funding_col") and not env_kwargs.get("obs_affine")):
+        # same result as the loop below (test_fast_eval.py), in one batch
+        import fast_eval
+        per_segment = fast_eval.evaluate(
+            trader.model, df["close"].values.astype(float), df[env_kwargs["funding_col"]].values.astype(float),
+            df[feature_columns].values.astype(np.float32), segments, env_kwargs)
+        return float(np.mean([m[fitness_metric] for m in per_segment])), per_segment
     per_segment = []
     for i, _ in enumerate(segments):
         env = TradingEnv(

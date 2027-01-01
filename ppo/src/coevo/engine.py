@@ -162,6 +162,18 @@ class EngineConfig:
     # reference minus always-long, mean rhat24, mean rhat72), so it can aim at windows where the forecast matters
     adv_gate_desc: bool = False
     gate_q: tuple = (0.25,)            # regret_gate antagonist: forecast-gate quantiles
+    # antagonist guidance (V13): after each match, one supervised pass pulling the trader toward the best simple
+    # rule (always-long or a forecast gate) on the served windows where that rule still beats it. Weight falls
+    # linearly to 0 by the last generation, so PPO has the final word. 0 = off
+    guide_coef: float = 0.0
+    # the lock also keeps the pool's share of windows where simply holding is the best rule, so chasing forecast
+    # windows cannot teach the traders to stay out of the market (needs adv_regime_lock and regret_gate)
+    adv_rule_lock: bool = False
+    guide_split: bool = False          # each trader is guided by one rule only (id modulo the number of rules)
+    # teacher ablation: change the rules that teach, never the adversaries' regret reference
+    guide_drop: tuple = ()             # teachers to leave out: "24h", "72h", "hold"
+    guide_add: tuple = ()              # extra teachers: "cash", "trend", "calm", "4h"
+    guide_skip_losing: bool = False    # teach nothing where even the best rule has Sharpe <= 0
 
 
 class CoevolutionEngine:
@@ -273,6 +285,10 @@ class CoevolutionEngine:
 
         if config.env_fitness == "regret_gate" and self.env_pop is not None:
             self._ref_by_start = self._gate_reference()
+        if config.guide_coef:
+            self._gate_reference()
+            self._guide_feats = pool.df[feature_columns].values.astype(np.float32)
+            self._lessons = self._teacher_lessons()
 
         # which regime each segment belongs to, so the curriculum the adversary
         # actually served can be logged (not just the genome that chose it)
@@ -668,7 +684,61 @@ class CoevolutionEngine:
         always = SimpleNamespace(predict=lambda obs, deterministic=True: (1, None))
         refs.append([m[self.cfg.fitness_metric] for m in tp.evaluate_on_segments(
             SimpleNamespace(model=always), self.pool.df, self.feature_columns, segs, self.env_kwargs)[1]])
+        if cols:      # which rule won each window (index into rules; None = always long), for guide_coef
+            rules = [(list(self.feature_columns).index(c), float(self.pool.df[c].quantile(q)))
+                     for c in cols for q in self.cfg.gate_q] + [None]
+            self._best_rule = {st: rules[int(np.argmax(r))] for (st, _), *r in zip(segs, *refs)}
+            self._rules, self._rule_score = rules, {st: r for (st, _), *r in zip(segs, *refs)}
         return {st: float(max(r)) for (st, _), *r in zip(segs, *refs)}
+
+    def _teacher_lessons(self):
+        """Per pool window, (score, actions at every decision bar) of each teacher rule."""
+        import fast_eval
+        cfg, df, F, fc = self.cfg, self.pool.df, self._guide_feats, list(self.feature_columns)
+        col, q = (lambda n: F[:, fc.index(n)]), (lambda n, p: float(df[n].quantile(p)))
+        always = np.ones(len(F), bool)
+        names = [f"{c[4:]}h" for c in ("rhat24", "rhat72") for _ in cfg.gate_q] + ["hold"]
+        keep = [i for i, n in enumerate(names) if n not in cfg.guide_drop]
+        rules = [always if self._rules[i] is None else F[:, self._rules[i][0]] > self._rules[i][1] for i in keep]
+        extra = {"cash": lambda: ~always,
+                 "trend": lambda: col("ema50_ema200_ratio") > q("ema50_ema200_ratio", .25),
+                 "calm": lambda: col("volatility_168h") < q("volatility_168h", .75),
+                 "4h": lambda: col("rhat4") > q("rhat4", .25)}
+        added = [extra[n]() for n in cfg.guide_add]
+        close, funding = df["close"].values.astype(float), (df[cfg.funding_col].values.astype(float) if added else None)
+        lessons = {}
+        for sg in self.pool.segments:
+            bars = np.arange(sg.start, sg.end - 1, cfg.decision_every)
+            scores = [self._rule_score[sg.start][i] for i in keep]
+            for n, hold in zip(cfg.guide_add, added):
+                # cash is scored 0: replaying it would charge the exit fee and give a meaningless -3.5
+                scores.append(0.0 if n == "cash" else summarize(fast_eval.replay(
+                    np.repeat(hold[bars][:, None], 2, 1), close, funding, sg.start, sg.end, cfg.trading_fee,
+                    cfg.slippage, cfg.decision_every, cfg.start_long)[0])[cfg.fitness_metric])
+            lessons[sg.start] = [(sc, h[bars].astype(np.int64)) for sc, h in zip(scores, rules + added)]
+        return lessons
+
+    def _guide(self, trader, segs, per_seg, gen):
+        """Supervised step toward the antagonist on windows where it beats the trader (see guide_coef)."""
+        coef = self.cfg.guide_coef * (1 - gen / max(1, self.cfg.generations - 1))
+        k, X, Y = self.cfg.decision_every, [], []
+        for (st, end), m in zip(segs, per_seg):
+            lessons = self._lessons[st]
+            i = trader.trader_id % len(lessons) if self.cfg.guide_split else int(np.argmax([sc for sc, _ in lessons]))
+            ref, y = lessons[i]
+            if coef <= 0 or ref <= m[self.cfg.fitness_metric] or (self.cfg.guide_skip_losing and ref <= 0):
+                continue
+            f = self._guide_feats[np.arange(st, end - 1, k)]
+            for state in ((0, 1, 0), (1, 0, 1)):
+                X.append(np.concatenate([f, np.tile(np.float32(state), (len(f), 1))], 1)); Y.append(y)
+        if not X:
+            return
+        X, Y = torch.as_tensor(np.concatenate(X)), torch.as_tensor(np.concatenate(Y))
+        pol = trader.model.policy
+        for idx in torch.randperm(len(X)).split(256):
+            loss = -coef * pol.get_distribution(X[idx]).log_prob(Y[idx]).mean()
+            pol.optimizer.zero_grad(); loss.backward()
+            torch.nn.utils.clip_grad_norm_(pol.parameters(), 0.5); pol.optimizer.step()
 
     def _uniform_segments(self, n):
         if self.cfg.segment_sampling == "regime_balanced":
@@ -682,6 +752,10 @@ class CoevolutionEngine:
         return [(self.pool.segments[i].start, self.pool.segments[i].end) for i in idx]
 
     def _adv_select(self, ind, n):
+        if self.cfg.adv_rule_lock:
+            lab = {s.start: f"{s.regime}|{'hold' if self._best_rule[s.start] is None else 'gate'}" for s in self.pool.segments}
+            want = [lab[st] for st, _ in self._uniform_segments(n)]
+            return ind.select_segments(self.pool, n, self.rng, want, np.array([lab[s.start] for s in self.pool.segments]))
         regimes = ([self._regime_by_start[st] for st, _ in self._uniform_segments(n)]
                    if self.cfg.adv_regime_lock else None)
         return ind.select_segments(self.pool, n, self.rng, regimes)
@@ -728,11 +802,15 @@ class CoevolutionEngine:
                 tp.train_on_segments(
                     trader, self.pool.df, self.feature_columns, segs,
                     kw, cfg.timesteps_per_match,
+                    # until V13 this env was unseeded, so the same run seed gave different models
+                    seed=int(np.random.randint(2**31)),
                 )
                 score, per_seg = tp.evaluate_on_segments(
                     trader, self.pool.df, self.feature_columns, segs,
                     kw, cfg.fitness_metric,
                 )
+                if cfg.guide_coef:
+                    self._guide(trader, segs, per_seg, gen)
                 no_trade = [m["no_trade"] for m in per_seg]
                 trader.record(score, float(np.mean(no_trade)), [m[cfg.fitness_metric] for m in per_seg])
 
