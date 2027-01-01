@@ -16,6 +16,13 @@ CANDIDATES = {
     "guide_frac50": {"coevolution": {"guide_coef": 0.5, "env_adversary_frac": 0.5}},   # control: guide:population
     "guide_bal": {"coevolution": {"guide_coef": 0.5, "adv_rule_lock": True}},          # control: guide:population
     "guide_div": {"coevolution": {"guide_coef": 0.5, "guide_split": True}, "population": {"guide_coef": 0.5, "guide_split": True}},
+    # teacher ablation (coevolution arm only, control: guide:coevolution on the same seeds); scored by lab_rules.py
+    "guide_nohold": {"coevolution": {"guide_coef": 0.5, "guide_drop": ("hold",)}},
+    "guide_no24": {"coevolution": {"guide_coef": 0.5, "guide_drop": ("24h",)}},
+    "guide_no72": {"coevolution": {"guide_coef": 0.5, "guide_drop": ("72h",)}},
+    "guide_cash": {"coevolution": {"guide_coef": 0.5, "guide_add": ("cash",)}},
+    "guide_rules7": {"coevolution": {"guide_coef": 0.5, "guide_add": ("cash", "trend", "calm", "4h")}},
+    "guide_skip": {"coevolution": {"guide_coef": 0.5, "guide_skip_losing": True}},
     "long24": {"all": {"generations": 24}},
     "pop12": {"all": {"n_traders": 12}},
     "klcap_frac50": {"coevolution": {"adv_kl_budget": 0.7, "env_adversary_frac": 0.5}},
